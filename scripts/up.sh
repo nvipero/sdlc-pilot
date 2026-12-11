@@ -182,6 +182,13 @@ check_clone() {
   branch="$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD)"
   [ "$branch" = "main" ] || die "host clone is on '$branch', expected main"
   [ -z "$(git -C "$REPO_DIR" status --porcelain)" ] || die "host clone has local changes"
+  # The container bind-mounts these whole, so ignored files in them load too (a
+  # host session's .claude/settings.local.json would be project settings there).
+  # Finder's .DS_Store is harmless and not counted.
+  local ignored
+  ignored="$(git -C "$REPO_DIR" status --porcelain --ignored -- .factory .claude .github .devcontainer CLAUDE.md \
+    | sed -n 's/^!! //p' | grep -v '\(^\|/\)\.DS_Store$' || true)"
+  [ -z "$ignored" ] || die "host clone has ignored files in folders mounted into the container: $(echo $ignored). Move them out of the clone or delete them"
   git -C "$REPO_DIR" fetch -q origin main || die "git fetch failed"
   local ahead behind
   read -r ahead behind < <(git -C "$REPO_DIR" rev-list --left-right --count HEAD...origin/main) \
@@ -263,10 +270,25 @@ stop_refresher() {
   rm -f "$RUN_DIR/refresher.pid"
 }
 
+# True while container $1 runs. A docker restart stops the container for a few
+# seconds, so a stopped container is checked again every 5 seconds for 30 seconds
+# before it counts as ended; a container that no longer exists ends at once.
+container_alive() {
+  local i
+  for i in 1 2 3 4 5 6 7; do
+    case "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" in
+      true) return 0 ;;
+      false) [ "$i" = 7 ] || { sleep 5 & wait $!; } ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 # Runs in the background while container $CID runs, checking every minute, so a
 # Mac waking from sleep gets a new token within a minute. It survives the
-# terminal closing; up.sh stop or the next start ends it. Exits with the
-# container and removes the token. It closes every inherited descriptor above
+# terminal closing and a docker restart; up.sh stop or the next start ends it.
+# Exits with the container and removes the token. It closes every inherited descriptor above
 # stderr, so a caller reading up.sh's output through a pipe is not kept waiting.
 start_refresher() {
   (
@@ -276,7 +298,7 @@ start_refresher() {
     done
     trap '' HUP
     trap 'remove_token; exit 0' TERM
-    while [ "$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null)" = "true" ]; do
+    while container_alive "$CID"; do
       if token_needs_refresh; then
         mint_token && echo "$(date -u +%FT%TZ) refreshed" || echo "$(date -u +%FT%TZ) refresh FAILED"
       fi
